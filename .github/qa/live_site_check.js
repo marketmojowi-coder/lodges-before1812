@@ -14,7 +14,7 @@ const path = require('path');
 const cfg = JSON.parse(fs.readFileSync(process.env.SITES_JSON || path.join(__dirname, 'sites.json'), 'utf8'));
 const AXE = fs.readFileSync(require.resolve('axe-core/axe.min.js'), 'utf8');
 // Text that only appears in member records or paid app data (same list as public_guard.py).
-const RECORD_MARKERS = [/window\.CTI_DATA/, /"ph"\s*:/, /"records"\s*:\s*\[/, /\bOriginal: National Archives/, /\bHeld at:/];
+const RECORD_MARKERS = [/window\.CTI_DATA/, /window\.[A-Z_]+_DATA\s*=/, /"ph"\s*:/, /"records"\s*:\s*\[/, /\bOriginal: National Archives/, /\bHeld at:/];
 const PLACEHOLDER = /\b(lorem ipsum|TODO|FIXME|TBD)\b/;
 // House terms and working text that must never reach a public page (visible text only).
 const HOUSE = (cfg.house_terms || []).map(t => ({ re: new RegExp(t.pattern, t.flags || ''), why: t.why, warn: !!t.warn_only }));

@@ -78,7 +78,8 @@
         "\\bOriginal: National Archives",
         "\\bHeld at:",
         "window\\.CTI_DATA",
-        "\"ph\"\\s*:"
+        "\"ph\"\\s*:",
+        "window\\.[A-Z_]+_DATA\\s*="
       ],
       "known": [
         {
