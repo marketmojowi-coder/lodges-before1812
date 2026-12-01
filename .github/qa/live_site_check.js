@@ -229,23 +229,37 @@ async function videoStatus(req, src) {
   }
   await browser.close();
 
+  // Known items: open defects tied to a dated owner step (sites.json "known"). They are listed apart and do not fail the run,
+  // so the day's result changes only when a NEW defect appears. A known item that no longer shows up is reported as cleared.
   let failing = 0;
+  const knownFor = S => (S.known || []).map(k => ({ ...k, re: new RegExp(k.pattern) }));
+  for (const S of out.sites) {
+    const K = knownFor(S); S.known_open = []; S.new_defects = [];
+    for (const d of S.defects) { const k = K.find(k => k.re.test(d)); (k ? S.known_open : S.new_defects).push(k ? `${d} [known since ${k.since}: ${k.why}]` : d); }
+    S.known_cleared = K.filter(k => !S.defects.some(d => k.re.test(d))).map(k => `${k.pattern} (${k.why})`);
+  }
+  const knownLinks = cfg.known_links || [];
+  out.external.new_broken = out.external.broken.filter(b => !knownLinks.some(k => b.href === k.href));
   const md = [`# Public site check ${out.run.slice(0, 16).replace('T', ' ')} UTC`, '',
     '| Site | Score | Trend | Pages | Videos playing | Videos broken | Defects | Warnings | Changes |', '|---|---|---|---|---|---|---|---|---|'];
   for (const S of out.sites) {
     md.push(`| [${S.name}](${S.url}) | ${S.score} | ${S.trend === null ? 'first run' : (S.trend > 0 ? '+' : '') + S.trend} | ${S.pages.length} | ${S.videos.ok} | ${S.videos.broken} | ${S.defects.length} | ${S.warnings.length} | ${S.changes ? S.changes.length : '-'} |`);
-    if (!S.warn_only) failing += S.defects.length;
+    if (!S.warn_only) failing += S.new_defects.length;
   }
   md.push('', `Outside links: ${out.external.ok} working, ${out.external.broken.length} broken, ${out.external.robot_blocked.length} refuse robots (check by hand).`);
   { const hp = out.sites.reduce((n, S) => n + Object.keys(S.headers || {}).length, 0), csp = out.sites.reduce((n, S) => n + Object.values(S.headers || {}).filter(h => h['content-security-policy']).length, 0); md.push('', `Security headers saved for ${hp} pages (${csp} send a content security policy; Fraternal Vault left out).`); }
-  failing += out.external.broken.length;
-  for (const S of out.sites) if (S.defects.length || S.warnings.length || (S.changes || []).length) {
+  failing += out.external.new_broken.length;
+  const nNew = out.sites.reduce((n, S) => n + (S.warn_only ? 0 : S.new_defects.length), 0) + out.external.new_broken.length, nKnown = out.sites.reduce((n, S) => n + S.known_open.length, 0);
+  md.splice(2, 0, `Result: ${nNew ? nNew + ' NEW defect' + (nNew > 1 ? 's' : '') : 'no new defects'}; ${nKnown} known item${nKnown === 1 ? '' : 's'} still open (waiting on a dated owner step).`, '');
+  for (const S of out.sites) if (S.defects.length || S.warnings.length || (S.changes || []).length || S.known_cleared.length) {
     md.push('', `## ${S.name}${S.warn_only ? ' (report only)' : ''}`);
-    S.defects.forEach(d => md.push(`- DEFECT: ${d}`));
+    S.new_defects.forEach(d => md.push(`- DEFECT: ${d}`));
+    S.known_open.forEach(d => md.push(`- known: ${d}`));
+    S.known_cleared.forEach(d => md.push(`- CLEARED (remove from known): ${d}`));
     S.warnings.forEach(d => md.push(`- warning: ${d}`));
     (S.changes || []).forEach(d => md.push(`- changed: ${d}`));
   }
-  if (out.external.broken.length) { md.push('', '## Broken outside links'); out.external.broken.forEach(b => md.push(`- ${b.href} (${b.status}) on ${b.from}`)); }
+  if (out.external.broken.length) { md.push('', '## Broken outside links'); out.external.broken.forEach(b => md.push(`- ${b.href} (${b.status}) on ${b.from}${out.external.new_broken.includes(b) ? '' : ' [known]'}`)); }
   fs.writeFileSync('qa-report.json', JSON.stringify(out, null, 1));
   fs.writeFileSync('qa-report.md', md.join('\n') + '\n');
   console.log(md.join('\n'));
