@@ -10,7 +10,8 @@ Every file must be on the allowlist below. A new file fails until the owner agre
 Each allowlisted picture is pinned by its SHA-256, so a swapped picture is blocked; a new or changed picture needs
 its new hash added here. A page or style sheet may embed at most 2,048 bytes of data: URIs in total, so an embedded
 picture or screenshot is blocked. The record markers are the site check's own list, RECORD_MARKERS in
-.github/qa/live_site_check.js, read here as text (never run); when that list cannot be read, nothing is published.
+.github/qa/live_site_check.js, read here as text (never run); when that list cannot be read, or the site check uses it
+anywhere but its one for-of loop, nothing is published.
 This guard has no notion of sites, so no sites.json allow_markers exception applies here.
 """
 import hashlib, html, os, re, sys
@@ -39,7 +40,9 @@ MAX_BYTES = 60_000          # a page or picture larger than this needs a look
 
 # --- Record markers: the RECORD_MARKERS array literal of .github/qa/live_site_check.js, parsed as text. Each marker
 # is translated to Python with JavaScript's meaning of \d, \w, \s, \b, the dot, ^ and $. A list or a marker that
-# cannot be read that way blocks the publish (fail closed); the guard keeps no list of its own.
+# cannot be read that way blocks the publish (fail closed); the guard keeps no list of its own. Outside its declaration
+# the name may appear once only, in the site check's one for-of loop at the start of a line and outside a /* */
+# comment, so an alias, a concat or any other change the guard cannot see also blocks the publish.
 class MarkerListError(ValueError):
     pass
 
@@ -47,6 +50,7 @@ class MarkerListError(ValueError):
 _RM_DECL = re.compile(r"(?m)^[ \t]*(?:const|let|var)[ \t]+RECORD_MARKERS[ \t]*=[ \t]*\[")
 _RM_CHANGE = re.compile(r"\bRECORD_MARKERS\s*(?:\.\s*(?:push|unshift|splice|pop|shift|fill|copyWithin|sort|reverse)\b"
                         r"|\.\s*length\s*=(?!=)|\[[^\]\n]*\]\s*=(?!=)|=(?!=))")
+_RM_USE = re.compile(r"(?m)^[ \t]*for\s*\(\s*const\s+[A-Za-z_$][\w$]*\s+of\s+RECORD_MARKERS\s*\)")
 _JS_FLAGS = {"i": re.I, "m": re.M, "s": re.S, "g": 0, "y": 0, "d": 0}  # u and v change what a pattern means: blocked
 _JS_WS = "\\t\\n\\x0b\\x0c\\r \\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff"  # JavaScript's \s
 _JS_LT = "\\n\\r\\u2028\\u2029"                                     # JavaScript's line terminators
@@ -124,6 +128,10 @@ def _js_marker_list(src):
         raise MarkerListError("the array is followed by more than the end of its statement")
     if not out:
         raise MarkerListError("RECORD_MARKERS is empty")
+    uses = [m.start() for m in re.finditer(r"\bRECORD_MARKERS\b", src) if not d.start() <= m.start() <= i]
+    loop = [m for m in _RM_USE.finditer(src) if src[:m.start()].rfind("/*") <= src[:m.start()].rfind("*/")]
+    if len(uses) != 1 or len(loop) != 1 or not loop[0].start() <= uses[0] < loop[0].end():
+        raise MarkerListError("RECORD_MARKERS is used other than in the site check's one for-of loop")
     return out
 
 
