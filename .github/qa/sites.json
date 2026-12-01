@@ -27,11 +27,6 @@
           "why": "hands off; Fraternal Vault changes only by its owner"
         },
         {
-          "pattern": "WCAG 2\\.2 AA color-contrast",
-          "since": "2026-11-23",
-          "why": "hands off; reported to its thread"
-        },
-        {
           "pattern": "member-record text on a public page \\(\\\\bHeld at:\\)",
           "since": "2026-11-19",
           "why": "hands off; owner to look (account.html)"
