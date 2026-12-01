@@ -14,7 +14,8 @@
       "forbid": [
         "Coming soon"
       ],
-      "why_expect": "$9.99 tier opened Nov 27 2026 (GeoStone PR #32, owner merged)"
+      "why_expect": "$9.99 tier opened Nov 27 2026 (GeoStone PR #32, owner merged)",
+      "settle_selector_gone": "#op"
     },
     {
       "name": "Fraternal Vault (test only, never changed here)",

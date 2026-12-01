@@ -145,6 +145,9 @@ async function videoStatus(req, src) {
         for (const m of RECORD_MARKERS) if (!(site.allow_markers || []).includes(m.source) && m.test(info.html)) S.defects.push(`${url}: member-record text on a public page (${m.source})`);
         const ph = info.html.replace(/<script[\s\S]*?<\/script>/g, '').match(PLACEHOLDER);
         if (ph) S.warnings.push(`${url}: placeholder text "${ph[0]}"`);
+        // Let opening animations finish first: a fade caught midway reads as low contrast.
+        await page.waitForFunction(() => document.getAnimations().every(a => a.playState !== 'running' || a.effect.getComputedTiming().endTime === Infinity), null, { timeout: 8000 }).catch(() => {});
+        if (site.settle_selector_gone) await page.waitForFunction(sel => !document.querySelector(sel), site.settle_selector_gone, { timeout: 8000 }).catch(() => {});
         await page.addScriptTag({ content: AXE });
         const viol = await page.evaluate(async () => (await axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] } })).violations.map(v => ({ id: v.id, impact: v.impact, n: v.nodes.length, help: v.help })));
         for (const v of viol) (['serious', 'critical'].includes(v.impact) ? S.defects : S.warnings).push(`${url}: WCAG 2.2 AA ${v.id} (${v.impact}, ${v.n} places): ${v.help}`);
@@ -175,7 +178,12 @@ async function videoStatus(req, src) {
       const norm = u => { try { return new URL(u).pathname.replace(/\/index\.html$/, '/').replace(/\.html$/, '').replace(/\/$/, '') || '/'; } catch (e) { return u; } };
       const locPaths = new Set(locs.map(norm)), seenPaths = new Set([...seen].map(norm));
       for (const u of locs) if (u.startsWith(scope) && !seenPaths.has(norm(u))) { const s = await status(req, u); if (!(s < 400)) S.defects.push(`sitemap.xml lists ${u}, which does not load (${s})`); else S.warnings.push(`sitemap.xml lists ${u}, but no page links to it`); }
-      for (const u of seen) if (!u.includes('?') && !locPaths.has(norm(u))) S.warnings.push(`${u} is served but not in sitemap.xml`);
+      // Only HTML pages count, and pages robots.txt keeps out of search (Disallow for every robot) are meant to be left out.
+      const rb = await req.get(origin + '/robots.txt', { timeout: 20000 }).catch(() => null);
+      const disallow = [];
+      if (rb && rb.status() === 200) { let all = false; for (const line of (await rb.text()).split(/\r?\n/)) { const m = line.match(/^\s*(user-agent|disallow)\s*:\s*(\S*)/i); if (!m) continue; if (/user-agent/i.test(m[1])) all = m[2] === '*'; else if (all && m[2]) disallow.push(m[2]); } }
+      const pages = Object.keys(S.inventory).map(k => origin + k);
+      for (const u of pages) { const path = new URL(u).pathname; if (!u.includes('?') && !locPaths.has(norm(u)) && !disallow.some(d => path.startsWith(d))) S.warnings.push(`${u} is served but not in sitemap.xml`); }
     }
     // Content changes since the last run.
     const prevS = PREV && PREV.sites.find(x => x.name === S.name);
