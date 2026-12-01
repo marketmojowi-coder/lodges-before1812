@@ -41,8 +41,10 @@ MAX_BYTES = 60_000          # a page or picture larger than this needs a look
 # --- Record markers: the RECORD_MARKERS array literal of .github/qa/live_site_check.js, parsed as text. Each marker
 # is translated to Python with JavaScript's meaning of \d, \w, \s, \b, the dot, ^ and $. A list or a marker that
 # cannot be read that way blocks the publish (fail closed); the guard keeps no list of its own. Outside its declaration
-# the name may appear once only, in the site check's one for-of loop at the start of a line and outside a /* */
-# comment, so an alias, a concat or any other change the guard cannot see also blocks the publish.
+# the name may appear once only, also when \u escapes are decoded, in the site check's one for-of loop at the start of
+# a line and outside a /* */ comment, so an alias, a concat or any other change made through the name also blocks the
+# publish. Limits: the guard reads text, so code that reaches the list without its name (eval, a decoy loop in a string
+# or dead code, a prototype override), a second marker list, or a /* written inside a string or // comment is not seen.
 class MarkerListError(ValueError):
     pass
 
@@ -55,6 +57,25 @@ _JS_FLAGS = {"i": re.I, "m": re.M, "s": re.S, "g": 0, "y": 0, "d": 0}  # u and v
 _JS_WS = "\\t\\n\\x0b\\x0c\\r \\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff"  # JavaScript's \s
 _JS_LT = "\\n\\r\\u2028\\u2029"                                     # JavaScript's line terminators
 _JS_W = "A-Za-z0-9_"                                                    # JavaScript's \w (no u flag)
+_JS_UESC = re.compile(r"\\u(?:\{([0-9A-Fa-f]+)\}|([0-9A-Fa-f]{4}))")    # \uXXXX and \u{X}, valid in a JavaScript name
+
+
+def _js_unescape(s):
+    """s with each \\u escape decoded, so a name spelled with escapes reads as the name."""
+    return _JS_UESC.sub(lambda m: chr(min(int(m.group(1) or m.group(2), 16), 0x10FFFF)), s)
+
+
+def _in_block_comment(src, pos):
+    """True when pos is inside a /* */ comment. A closer counts only after its opener, so "/*/" stays open."""
+    k = 0
+    while True:
+        j = src.find("/*", k)
+        if j < 0 or j >= pos:
+            return False
+        e = src.find("*/", j + 2)
+        if e < 0 or pos < e + 2:
+            return True
+        k = e + 2
 
 
 def _js_skip(src, i):
@@ -77,7 +98,7 @@ def _js_skip(src, i):
 
 def _js_marker_list(src):
     """[(pattern text, flags)] of the one RECORD_MARKERS array literal."""
-    decl = [m for m in _RM_DECL.finditer(src) if src[:m.start()].rfind("/*") <= src[:m.start()].rfind("*/")]
+    decl = [m for m in _RM_DECL.finditer(src) if not _in_block_comment(src, m.start())]
     if len(decl) != 1:
         raise MarkerListError("no RECORD_MARKERS array declaration" if not decl else "RECORD_MARKERS is declared more than once")
     d = decl[0]
@@ -129,8 +150,9 @@ def _js_marker_list(src):
     if not out:
         raise MarkerListError("RECORD_MARKERS is empty")
     uses = [m.start() for m in re.finditer(r"\bRECORD_MARKERS\b", src) if not d.start() <= m.start() <= i]
-    loop = [m for m in _RM_USE.finditer(src) if src[:m.start()].rfind("/*") <= src[:m.start()].rfind("*/")]
-    if len(uses) != 1 or len(loop) != 1 or not loop[0].start() <= uses[0] < loop[0].end():
+    named = re.findall(r"\bRECORD_MARKERS\b", _js_unescape(src[:d.start()]) + "\n" + _js_unescape(src[i + 1:]))
+    loop = [m for m in _RM_USE.finditer(src) if not _in_block_comment(src, m.start())]
+    if len(uses) != 1 or len(named) != 1 or len(loop) != 1 or not loop[0].start() <= uses[0] < loop[0].end():
         raise MarkerListError("RECORD_MARKERS is used other than in the site check's one for-of loop")
     return out
 
