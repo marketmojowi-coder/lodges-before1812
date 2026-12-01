@@ -14,10 +14,12 @@ const path = require('path');
 const cfg = JSON.parse(fs.readFileSync(process.env.SITES_JSON || path.join(__dirname, 'sites.json'), 'utf8'));
 const AXE = fs.readFileSync(require.resolve('axe-core/axe.min.js'), 'utf8');
 // Text that only appears in member records or paid app data (same list as public_guard.py).
-const RECORD_MARKERS = [/window\.CTI_DATA/, /"ph"\s*:/, /"records"\s*:\s*\[/, /\bOriginal: National Archives/, /\bHeld at:/];
+const RECORD_MARKERS = [/window\.CTI_DATA/, /window\.[A-Z_]+_DATA\s*=/, /"ph"\s*:/, /"records"\s*:\s*\[/, /\bOriginal: National Archives/, /\bHeld at:/];
 const PLACEHOLDER = /\b(lorem ipsum|TODO|FIXME|TBD)\b/;
 // House terms and working text that must never reach a public page (visible text only).
 const HOUSE = (cfg.house_terms || []).map(t => ({ re: new RegExp(t.pattern, t.flags || ''), why: t.why, warn: !!t.warn_only }));
+const KEEP_HEADERS = ['content-security-policy', 'x-content-type-options', 'referrer-policy', 'strict-transport-security', 'x-frame-options', 'permissions-policy'];
+const SKIP_HEADER_HOSTS = new Set(['atlas-223f5.web.app', 'atlas-223f5.firebaseapp.com']); // Fraternal Vault: hands off
 const PREV = (() => { try { return JSON.parse(fs.readFileSync(process.env.PREV_REPORT || 'previous/qa-report.json', 'utf8')); } catch (e) { return null; } })();
 // OFFLINE=1: source copies served on this machine; outside links and videos are not checked.
 const OFFLINE = !!process.env.OFFLINE;
@@ -51,6 +53,7 @@ async function videoStatus(req, src) {
     const S = { ...site, pages: [], defects: [], warnings: [], videos: { ok: 0, broken: 0 } };
     const queue = [site.url], seen = new Set(), linkedFrom = new Set([site.url]);
     S.inventory = {};
+    S.headers = {}; // security headers per page, read offline by security/web_baseline.py
     while (queue.length && seen.size < (cfg.max_pages_per_site || 30)) {
       const url = queue.shift().split('#')[0].replace(/\/index\.html$/, '/');
       if (seen.has(url)) continue;
@@ -65,6 +68,7 @@ async function videoStatus(req, src) {
         if (resp) { let n = 0, q = resp.request(); while ((q = q.redirectedFrom())) n++; if (n > 1) S.warnings.push(`${url}: reached through ${n} redirects (make links point at the final address)`); }
         if (!resp || resp.status() >= 400) { S.defects.push(`${url}: page did not load (${P.status})`); await page.close(); continue; }
         if (!/html/i.test(resp.headers()['content-type'] || 'text/html')) { await page.close(); continue; } // a file, not a page
+        if (!SKIP_HEADER_HOSTS.has(new URL(url).hostname)) { const h = resp.headers(), keep = {}; for (const k of KEEP_HEADERS) keep[k] = h[k] ?? null; S.headers[url.replace(origin, '') || '/'] = keep; }
         await page.waitForTimeout(800);
         const info = await page.evaluate(() => ({
           title: document.title,
@@ -99,12 +103,12 @@ async function videoStatus(req, src) {
         for (const o of new Set(info.ogimg)) if (!OFFLINE || new URL(o, url).origin === origin) { const s = await status(req, new URL(o, url).href); if (!(s < 400)) S.defects.push(`${url}: share picture ${o} does not load (${s})`); }
         for (const o of info.options) if (/^[a-z_]+\s*\(0\)$/.test(o)) S.warnings.push(`${url}: filter option "${o}" is a raw code with no records`);
         for (const h of HOUSE) { const m = info.text.match(h.re); if (m) (h.warn ? S.warnings : S.defects).push(`${url}: "${m[0]}" on the page: ${h.why}`); }
-        const idset = new Set(info.ids);
+        const idset = new Set(info.ids), missingAnchors = new Set();
         for (const l of info.links) {
           const raw = l.raw || '';
           if (/^mailto:/i.test(raw)) { if (!/^mailto:[^@\s?]+@[^@\s?]+\.[a-z]{2,}(\?.*)?$/i.test(raw)) S.defects.push(`${url}: badly formed e-mail link "${raw}"`); continue; }
           if (/^tel:/i.test(raw)) { if (!/^tel:\+?[\d\-(). ]{7,}$/i.test(raw)) S.defects.push(`${url}: badly formed phone link "${raw}"`); continue; }
-          if (raw.startsWith('#')) { if (raw.length > 1 && !/^#[!/]/.test(raw) && !idset.has(decodeURIComponent(raw.slice(1)))) S.defects.push(`${url}: link "${raw}" points to a place that is not on the page`); continue; }
+          if (raw.startsWith('#')) { if (raw.length > 1 && !/^#[!/]/.test(raw) && !idset.has(decodeURIComponent(raw.slice(1)))) missingAnchors.add(raw); continue; }
           if (url.startsWith('https:') && /^http:\/\//i.test(l.href)) S.warnings.push(`${url}: insecure http link ${l.href}`);
           if (/^javascript:/i.test(l.raw || '')) { S.defects.push(`${url}: link "${l.raw}" is a script, not a link`); continue; }
           if (l.href.startsWith(scope) || (l.href.startsWith(origin) && scope === origin + '/')) {
@@ -123,6 +127,9 @@ async function videoStatus(req, src) {
           const v = await videoStatus(req, f);
           if (v.ok) S.videos.ok++; else { S.videos.broken++; S.defects.push(`${url}: video ${v.id || f} does not play (${v.why || 'error'})`); }
         }
+        // Three or more missing #targets on one page means the page routes by #hash (a single-page app); those links are screens, not places.
+        if (missingAnchors.size >= 3) S.warnings.push(`${url}: ${missingAnchors.size} #links have no matching place; the page looks like it switches screens by #hash, so they were not checked`);
+        else for (const raw of missingAnchors) S.defects.push(`${url}: link "${raw}" points to a place that is not on the page`);
         // Per-site content rules from sites.json: text that must be on the home page, text that must never appear.
         const isHome = url === site.url.split('#')[0];
         if (isHome) {
@@ -138,6 +145,9 @@ async function videoStatus(req, src) {
         for (const m of RECORD_MARKERS) if (!(site.allow_markers || []).includes(m.source) && m.test(info.html)) S.defects.push(`${url}: member-record text on a public page (${m.source})`);
         const ph = info.html.replace(/<script[\s\S]*?<\/script>/g, '').match(PLACEHOLDER);
         if (ph) S.warnings.push(`${url}: placeholder text "${ph[0]}"`);
+        // Let opening animations finish first: a fade caught midway reads as low contrast.
+        await page.waitForFunction(() => document.getAnimations().every(a => a.playState !== 'running' || a.effect.getComputedTiming().endTime === Infinity), null, { timeout: 8000 }).catch(() => {});
+        if (site.settle_selector_gone) await page.waitForFunction(sel => !document.querySelector(sel), site.settle_selector_gone, { timeout: 8000 }).catch(() => {});
         await page.addScriptTag({ content: AXE });
         const viol = await page.evaluate(async () => (await axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] } })).violations.map(v => ({ id: v.id, impact: v.impact, n: v.nodes.length, help: v.help })));
         for (const v of viol) (['serious', 'critical'].includes(v.impact) ? S.defects : S.warnings).push(`${url}: WCAG 2.2 AA ${v.id} (${v.impact}, ${v.n} places): ${v.help}`);
@@ -168,7 +178,12 @@ async function videoStatus(req, src) {
       const norm = u => { try { return new URL(u).pathname.replace(/\/index\.html$/, '/').replace(/\.html$/, '').replace(/\/$/, '') || '/'; } catch (e) { return u; } };
       const locPaths = new Set(locs.map(norm)), seenPaths = new Set([...seen].map(norm));
       for (const u of locs) if (u.startsWith(scope) && !seenPaths.has(norm(u))) { const s = await status(req, u); if (!(s < 400)) S.defects.push(`sitemap.xml lists ${u}, which does not load (${s})`); else S.warnings.push(`sitemap.xml lists ${u}, but no page links to it`); }
-      for (const u of seen) if (!u.includes('?') && !locPaths.has(norm(u))) S.warnings.push(`${u} is served but not in sitemap.xml`);
+      // Only HTML pages count, and pages robots.txt keeps out of search (Disallow for every robot) are meant to be left out.
+      const rb = await req.get(origin + '/robots.txt', { timeout: 20000 }).catch(() => null);
+      const disallow = [];
+      if (rb && rb.status() === 200) { let all = false; for (const line of (await rb.text()).split(/\r?\n/)) { const m = line.match(/^\s*(user-agent|disallow)\s*:\s*(\S*)/i); if (!m) continue; if (/user-agent/i.test(m[1])) all = m[2] === '*'; else if (all && m[2]) disallow.push(m[2]); } }
+      const pages = Object.keys(S.inventory).map(k => origin + k);
+      for (const u of pages) { const path = new URL(u).pathname; if (!u.includes('?') && !locPaths.has(norm(u)) && !disallow.some(d => path.startsWith(d))) S.warnings.push(`${u} is served but not in sitemap.xml`); }
     }
     // Content changes since the last run.
     const prevS = PREV && PREV.sites.find(x => x.name === S.name);
@@ -214,22 +229,37 @@ async function videoStatus(req, src) {
   }
   await browser.close();
 
+  // Known items: open defects tied to a dated owner step (sites.json "known"). They are listed apart and do not fail the run,
+  // so the day's result changes only when a NEW defect appears. A known item that no longer shows up is reported as cleared.
   let failing = 0;
+  const knownFor = S => (S.known || []).map(k => ({ ...k, re: new RegExp(k.pattern) }));
+  for (const S of out.sites) {
+    const K = knownFor(S); S.known_open = []; S.new_defects = [];
+    for (const d of S.defects) { const k = K.find(k => k.re.test(d)); (k ? S.known_open : S.new_defects).push(k ? `${d} [known since ${k.since}: ${k.why}]` : d); }
+    S.known_cleared = K.filter(k => !S.defects.some(d => k.re.test(d))).map(k => `${k.pattern} (${k.why})`);
+  }
+  const knownLinks = cfg.known_links || [];
+  out.external.new_broken = out.external.broken.filter(b => !knownLinks.some(k => b.href === k.href));
   const md = [`# Public site check ${out.run.slice(0, 16).replace('T', ' ')} UTC`, '',
     '| Site | Score | Trend | Pages | Videos playing | Videos broken | Defects | Warnings | Changes |', '|---|---|---|---|---|---|---|---|---|'];
   for (const S of out.sites) {
     md.push(`| [${S.name}](${S.url}) | ${S.score} | ${S.trend === null ? 'first run' : (S.trend > 0 ? '+' : '') + S.trend} | ${S.pages.length} | ${S.videos.ok} | ${S.videos.broken} | ${S.defects.length} | ${S.warnings.length} | ${S.changes ? S.changes.length : '-'} |`);
-    if (!S.warn_only) failing += S.defects.length;
+    if (!S.warn_only) failing += S.new_defects.length;
   }
   md.push('', `Outside links: ${out.external.ok} working, ${out.external.broken.length} broken, ${out.external.robot_blocked.length} refuse robots (check by hand).`);
-  failing += out.external.broken.length;
-  for (const S of out.sites) if (S.defects.length || S.warnings.length || (S.changes || []).length) {
+  { const hp = out.sites.reduce((n, S) => n + Object.keys(S.headers || {}).length, 0), csp = out.sites.reduce((n, S) => n + Object.values(S.headers || {}).filter(h => h['content-security-policy']).length, 0); md.push('', `Security headers saved for ${hp} pages (${csp} send a content security policy; Fraternal Vault left out).`); }
+  failing += out.external.new_broken.length;
+  const nNew = out.sites.reduce((n, S) => n + (S.warn_only ? 0 : S.new_defects.length), 0) + out.external.new_broken.length, nKnown = out.sites.reduce((n, S) => n + S.known_open.length, 0);
+  md.splice(2, 0, `Result: ${nNew ? nNew + ' NEW defect' + (nNew > 1 ? 's' : '') : 'no new defects'}; ${nKnown} known item${nKnown === 1 ? '' : 's'} still open (waiting on a dated owner step).`, '');
+  for (const S of out.sites) if (S.defects.length || S.warnings.length || (S.changes || []).length || S.known_cleared.length) {
     md.push('', `## ${S.name}${S.warn_only ? ' (report only)' : ''}`);
-    S.defects.forEach(d => md.push(`- DEFECT: ${d}`));
+    S.new_defects.forEach(d => md.push(`- DEFECT: ${d}`));
+    S.known_open.forEach(d => md.push(`- known: ${d}`));
+    S.known_cleared.forEach(d => md.push(`- CLEARED (remove from known): ${d}`));
     S.warnings.forEach(d => md.push(`- warning: ${d}`));
     (S.changes || []).forEach(d => md.push(`- changed: ${d}`));
   }
-  if (out.external.broken.length) { md.push('', '## Broken outside links'); out.external.broken.forEach(b => md.push(`- ${b.href} (${b.status}) on ${b.from}`)); }
+  if (out.external.broken.length) { md.push('', '## Broken outside links'); out.external.broken.forEach(b => md.push(`- ${b.href} (${b.status}) on ${b.from}${out.external.new_broken.includes(b) ? '' : ' [known]'}`)); }
   fs.writeFileSync('qa-report.json', JSON.stringify(out, null, 1));
   fs.writeFileSync('qa-report.md', md.join('\n') + '\n');
   console.log(md.join('\n'));
