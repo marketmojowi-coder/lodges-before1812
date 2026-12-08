@@ -36,7 +36,7 @@ async function shoot(page, name, url, kind) {
   fs.writeFileSync(path.join(SHOTS, name + '.jpg'), buf);
   const r = await page.evaluate(async (b64) => {
     const img = new Image(); img.src = 'data:image/jpeg;base64,' + b64; await img.decode();
-    const W = 360, H = Math.round(img.height * W / img.width), c = document.createElement('canvas');
+    const W = 640, H = Math.round(img.height * W / img.width), c = document.createElement('canvas');
     c.width = W; c.height = H; const x = c.getContext('2d'); x.drawImage(img, 0, 0, W, H);
     const d = x.getImageData(0, 0, W, H).data; let n = 0, s = 0, s2 = 0;
     for (let i = 0; i < d.length; i += 16) { const l = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]; n++; s += l; s2 += l * l; }
