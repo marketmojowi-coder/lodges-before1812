@@ -6,6 +6,11 @@ on:
   schedule:
     - cron: "17 11 * * *"   # 6:17 a.m. Chicago (standard time)
   workflow_dispatch:
+    inputs:
+      print_pictures:
+        description: "Also print the page thumbnails into the log (for the owner's visual link board)"
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -50,3 +55,14 @@ jobs:
           name: site-check-report
           path: .github/qa/qa-report.*
           retention-days: 30
+      - name: Keep the page pictures (visual check; open the zip to look through every page)
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: page-pictures
+          path: .github/qa/shots/
+          retention-days: 14
+      - name: Print the page thumbnails for the visual link board
+        if: always() && inputs.print_pictures
+        working-directory: .github/qa
+        run: node -e 'const d=require("./shots/index.json");for(const s of d.shots)console.log("SHOT\t"+JSON.stringify(s))' || true

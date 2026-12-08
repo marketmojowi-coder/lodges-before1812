@@ -24,6 +24,27 @@ const PREV = (() => { try { return JSON.parse(fs.readFileSync(process.env.PREV_R
 // OFFLINE=1: source copies served on this machine; outside links and videos are not checked.
 const OFFLINE = !!process.env.OFFLINE;
 const BOT_BLOCK = new Set([401, 403, 405, 429, 999]); // site refuses robots: listed, not counted as broken
+// Visual check (Dec 8 2026): a picture of every page as a visitor sees it, kept in shots/
+// (full size) and shots/index.json (small thumbnails for the owner's link board).
+// A page whose picture is nearly one flat colour is reported as "looks blank".
+// Fraternal Vault is hands off: never photographed.
+const SHOTS = process.env.SHOTS_DIR || 'shots';
+const THUMBS = [];
+async function shoot(page, name, url, kind) {
+  const buf = await page.screenshot({ type: 'jpeg', quality: 70 });
+  fs.mkdirSync(SHOTS, { recursive: true });
+  fs.writeFileSync(path.join(SHOTS, name + '.jpg'), buf);
+  const r = await page.evaluate(async (b64) => {
+    const img = new Image(); img.src = 'data:image/jpeg;base64,' + b64; await img.decode();
+    const W = 360, H = Math.round(img.height * W / img.width), c = document.createElement('canvas');
+    c.width = W; c.height = H; const x = c.getContext('2d'); x.drawImage(img, 0, 0, W, H);
+    const d = x.getImageData(0, 0, W, H).data; let n = 0, s = 0, s2 = 0;
+    for (let i = 0; i < d.length; i += 16) { const l = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]; n++; s += l; s2 += l * l; }
+    return { thumb: c.toDataURL('image/jpeg', 0.6), spread: Math.sqrt(Math.max(0, s2 / n - (s / n) ** 2)) };
+  }, buf.toString('base64')).catch(() => null);
+  if (r) THUMBS.push({ url, kind, file: name + '.jpg', spread: Math.round(r.spread * 10) / 10, thumb: r.thumb });
+  return r;
+}
 
 async function status(req, url) {
   try {
@@ -148,6 +169,9 @@ async function videoStatus(req, src) {
         // Let opening animations finish first: a fade caught midway reads as low contrast.
         await page.waitForFunction(() => document.getAnimations().every(a => a.playState !== 'running' || a.effect.getComputedTiming().endTime === Infinity), null, { timeout: 8000 }).catch(() => {});
         if (site.settle_selector_gone) await page.waitForFunction(sel => !document.querySelector(sel), site.settle_selector_gone, { timeout: 8000 }).catch(() => {});
+        const photo = !SKIP_HEADER_HOSTS.has(new URL(url).hostname);
+        const shotName = `${String(out.sites.length + 1).padStart(2, '0')}-${(url.replace(origin, '').replace(/[^\w]+/g, '-').replace(/^-|-$/g, '') || 'home').slice(0, 60)}`;
+        if (photo) { const v = await shoot(page, shotName, url, 'desktop 1280'); if (v && v.spread < 3) S.warnings.push(`${url}: page looks blank in its picture (one flat colour)`); }
         await page.addScriptTag({ content: AXE });
         const viol = await page.evaluate(async () => (await axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] } })).violations.map(v => ({ id: v.id, impact: v.impact, n: v.nodes.length, help: v.help })));
         for (const v of viol) (['serious', 'critical'].includes(v.impact) ? S.defects : S.warnings).push(`${url}: WCAG 2.2 AA ${v.id} (${v.impact}, ${v.n} places): ${v.help}`);
@@ -159,6 +183,7 @@ async function videoStatus(req, src) {
             break;
           }
         }
+        if (photo && url === site.url) { await page.setViewportSize({ width: 390, height: 844 }); await page.waitForTimeout(300); await shoot(page, shotName + '-phone', url, 'phone 390'); }
       } catch (e) {
         S.defects.push(`${url}: ${e.message.split('\n')[0].slice(0, 160)}`);
       }
@@ -260,6 +285,7 @@ async function videoStatus(req, src) {
     (S.changes || []).forEach(d => md.push(`- changed: ${d}`));
   }
   if (out.external.broken.length) { md.push('', '## Broken outside links'); out.external.broken.forEach(b => md.push(`- ${b.href} (${b.status}) on ${b.from}${out.external.new_broken.includes(b) ? '' : ' [known]'}`)); }
+  fs.mkdirSync(SHOTS, { recursive: true }); fs.writeFileSync(path.join(SHOTS, 'index.json'), JSON.stringify({ run: out.run, shots: THUMBS }));
   fs.writeFileSync('qa-report.json', JSON.stringify(out, null, 1));
   fs.writeFileSync('qa-report.md', md.join('\n') + '\n');
   console.log(md.join('\n'));
