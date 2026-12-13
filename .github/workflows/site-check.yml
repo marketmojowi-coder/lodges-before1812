@@ -6,6 +6,11 @@ on:
   schedule:
     - cron: "17 11 * * *"   # 6:17 a.m. Chicago (standard time)
   workflow_dispatch:
+    inputs:
+      print_pictures:
+        description: "Also print the page thumbnails into the log (for the owner's visual link board)"
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -13,8 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
       - name: Install the browser and the WCAG checker
@@ -23,7 +28,7 @@ jobs:
           npm install --no-save --no-audit --no-fund playwright@1.48.2 axe-core@4.10.2
           npx playwright install --with-deps chromium
       - name: Bring back the last report (to list what changed and the score trend)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .github/qa/previous
           key: site-check-${{ github.run_id }}
@@ -39,14 +44,25 @@ jobs:
         if: always()
         working-directory: .github/qa
         run: mkdir -p previous && cp qa-report.json previous/ || true
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@v6
         if: always()
         with:
           path: .github/qa/previous
           key: site-check-${{ github.run_id }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: site-check-report
           path: .github/qa/qa-report.*
           retention-days: 30
+      - name: Keep the page pictures (visual check; open the zip to look through every page)
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: page-pictures
+          path: .github/qa/shots/
+          retention-days: 14
+      - name: Print the page thumbnails for the visual link board
+        if: always() && inputs.print_pictures
+        working-directory: .github/qa
+        run: node -e 'const d=require("./shots/index.json");for(const s of d.shots)console.log("SHOT\t"+JSON.stringify(s))' || true
