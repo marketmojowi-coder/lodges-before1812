@@ -18,6 +18,8 @@ const RECORD_MARKERS = [/window\.CTI_DATA/, /window\.[A-Z_]+_DATA\s*=/, /"ph"\s*
 const PLACEHOLDER = /\b(lorem ipsum|TODO|FIXME|TBD)\b/;
 // House terms and working text that must never reach a public page (visible text only).
 const HOUSE = (cfg.house_terms || []).map(t => ({ re: new RegExp(t.pattern, t.flags || ''), why: t.why, warn: !!t.warn_only }));
+// AI training crawlers a robots.txt should name (Dec 13 2026 protection check; same list as GeoStone's robots.txt family).
+const TRAINING_BOTS = ['GPTBot', 'ChatGPT-User', 'OAI-SearchBot', 'CCBot', 'ClaudeBot', 'anthropic-ai', 'Claude-Web', 'Google-Extended', 'Applebot-Extended', 'PerplexityBot', 'Bytespider', 'Amazonbot', 'FacebookBot', 'meta-externalagent', 'cohere-ai', 'Diffbot', 'Omgilibot', 'ImagesiftBot'];
 const KEEP_HEADERS = ['content-security-policy', 'x-content-type-options', 'referrer-policy', 'strict-transport-security', 'x-frame-options', 'permissions-policy'];
 const SKIP_HEADER_HOSTS = new Set(['atlas-223f5.web.app', 'atlas-223f5.firebaseapp.com']); // Fraternal Vault: hands off
 const PREV = (() => { try { return JSON.parse(fs.readFileSync(process.env.PREV_REPORT || 'previous/qa-report.json', 'utf8')); } catch (e) { return null; } })();
@@ -90,6 +92,7 @@ async function videoStatus(req, src) {
         if (!resp || resp.status() >= 400) { S.defects.push(`${url}: page did not load (${P.status})`); await page.close(); continue; }
         if (!/html/i.test(resp.headers()['content-type'] || 'text/html')) { await page.close(); continue; } // a file, not a page
         if (!SKIP_HEADER_HOSTS.has(new URL(url).hostname)) { const h = resp.headers(), keep = {}; for (const k of KEEP_HEADERS) keep[k] = h[k] ?? null; S.headers[url.replace(origin, '') || '/'] = keep; }
+        if (url === site.url) S.home_xrobots = resp.headers()['x-robots-tag'] || '';
         await page.waitForTimeout(800);
         const info = await page.evaluate(() => ({
           title: document.title,
@@ -103,6 +106,7 @@ async function videoStatus(req, src) {
           lang: document.documentElement.lang,
           h1: [...document.querySelectorAll('h1')].map(h => h.innerText.trim()),
           favicon: !!document.querySelector('link[rel~="icon"]'),
+          robots: [...document.querySelectorAll('meta[name="robots" i]')].map(m => m.content).join(', '),
           ids: [...document.querySelectorAll('[id],a[name]')].map(e => e.id || e.getAttribute('name')),
 
 
@@ -111,6 +115,7 @@ async function videoStatus(req, src) {
           options: [...document.querySelectorAll('option')].map(o => o.textContent.trim()),
         }));
         P.title = info.title;
+        if (url === site.url) S.home_meta_robots = info.robots;
         if (!info.title) S.defects.push(`${url}: page has no title`);
         // Content inventory, compared with the last run.
         const words = (info.text.match(/\S+/g) || []).length;
@@ -210,6 +215,30 @@ async function videoStatus(req, src) {
       const pages = Object.keys(S.inventory).map(k => origin + k);
       for (const u of pages) { const path = new URL(u).pathname; if (!u.includes('?') && !locPaths.has(norm(u)) && !disallow.some(d => path.startsWith(d))) S.warnings.push(`${u} is served but not in sitemap.xml`); }
     }
+    // Protection signals (Dec 13 2026): robots.txt naming AI training crawlers, and a noai tag or header on the home page.
+    // Requests, not locks; a project page on github.io cannot serve its own robots.txt, so only the tag counts there.
+    {
+      const u0 = new URL(site.url), projectPage = /\.github\.io$/.test(u0.hostname) && u0.pathname.length > 1, subPage = !projectPage && u0.pathname.length > 1;
+      const G = { robots_txt: null, training_blocked: [], noai_header: /noai/i.test(S.home_xrobots || ''), noai_meta: /noai/i.test(S.home_meta_robots || '') };
+      if (!projectPage && !subPage) {
+        const r = await req.get(origin + '/robots.txt', { timeout: 20000 }).catch(() => null);
+        G.robots_txt = r ? r.status() : 'no answer';
+        if (r && r.status() === 200) {
+          const blocked = new Set(); let agents = [], inRules = false;
+          for (const line of (await r.text()).split(/\r?\n/)) {
+            const m = line.replace(/#.*/, '').match(/^\s*([\w-]+)\s*:\s*(.*?)\s*$/); if (!m) continue;
+            const k = m[1].toLowerCase();
+            if (k === 'user-agent') { if (inRules) { agents = []; inRules = false; } agents.push(m[2].toLowerCase()); }
+            else { inRules = true; if (k === 'disallow' && m[2] === '/') agents.forEach(a => blocked.add(a)); }
+          }
+          G.training_blocked = TRAINING_BOTS.filter(b => blocked.has('*') || blocked.has(b.toLowerCase()));
+        }
+        if (G.robots_txt !== 200) S.warnings.push(`${origin}/robots.txt: not found (${G.robots_txt}); AI training crawlers are not asked to stay out`);
+        else if (!G.training_blocked.length) S.warnings.push(`${origin}/robots.txt names none of the ${TRAINING_BOTS.length} AI training crawlers`);
+      }
+      if (S.pages.some(p => p.url === site.url && p.status < 400) && !G.noai_header && !G.noai_meta) S.warnings.push(`${site.url}: no noai signal (no "noai" robots tag in the page and no X-Robots-Tag header)`);
+      S.protection = G; delete S.home_xrobots; delete S.home_meta_robots;
+    }
     // Content changes since the last run.
     const prevS = PREV && PREV.sites.find(x => x.name === S.name);
     const before = prevS && prevS.inventory;
@@ -273,6 +302,8 @@ async function videoStatus(req, src) {
   }
   md.push('', `Outside links: ${out.external.ok} working, ${out.external.broken.length} broken, ${out.external.robot_blocked.length} refuse robots (check by hand).`);
   { const hp = out.sites.reduce((n, S) => n + Object.keys(S.headers || {}).length, 0), csp = out.sites.reduce((n, S) => n + Object.values(S.headers || {}).filter(h => h['content-security-policy']).length, 0); md.push('', `Security headers saved for ${hp} pages (${csp} send a content security policy; Fraternal Vault left out).`); }
+  { const pr = out.sites.filter(S => S.protection), noai = pr.filter(S => S.protection.noai_header || S.protection.noai_meta).length, rt = pr.filter(S => S.protection.robots_txt !== null), rtOk = rt.filter(S => S.protection.training_blocked.length).length;
+    md.push('', `Protection: ${noai} of ${pr.length} home pages send a noai signal; ${rtOk} of ${rt.length} site robots.txt files name AI training crawlers (requests, not locks).`); }
   failing += out.external.new_broken.length;
   const nNew = out.sites.reduce((n, S) => n + (S.warn_only ? 0 : S.new_defects.length), 0) + out.external.new_broken.length, nKnown = out.sites.reduce((n, S) => n + S.known_open.length, 0);
   md.splice(2, 0, `Result: ${nNew ? nNew + ' NEW defect' + (nNew > 1 ? 's' : '') : 'no new defects'}; ${nKnown} known item${nKnown === 1 ? '' : 's'} still open (waiting on a dated owner step).`, '');
